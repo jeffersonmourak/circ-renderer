@@ -66,6 +66,62 @@ export function junctionCells(group: readonly RoutedWire[]): string[] {
   return out.sort();
 }
 
+/** The layout-derived indexes a draw reads; see `CircCanvas.drawIndex`. */
+interface DrawIndex {
+  compById: Map<number, PlacedComponent>;
+  /** Per component, the wire at each of its ports in port order: the first
+   *  wire into an input port and the first out of an output port, or -1. */
+  portWires: Map<PlacedComponent, { in: number[]; out: number[] }>;
+  /** Per source with two or more wires, in the order the layout first names
+   *  it: the real driver that colours it and the cells where its net branches,
+   *  in `junctionCells` order. A source whose wires never branch is kept with
+   *  no cells, since it still sets the fill style. */
+  junctions: { realSrcId: number; cells: { x: number; y: number }[] }[];
+}
+
+function buildDrawIndex(layout: LayoutGrid): DrawIndex {
+  const compById = new Map<number, PlacedComponent>();
+  for (const c of layout.components) compById.set(c.id, c);
+
+  // The first wire at each (component, port), which is what `findIndex` gave.
+  const firstInto = new Map<number, Map<unknown, number>>();
+  const firstOutOf = new Map<number, Map<unknown, number>>();
+  const note = (table: Map<number, Map<unknown, number>>, id: number, port: unknown, wireIdx: number) => {
+    let byPort = table.get(id);
+    if (!byPort) table.set(id, (byPort = new Map()));
+    if (!byPort.has(port)) byPort.set(port, wireIdx);
+  };
+  const bySrc = new Map<number, RoutedWire[]>();
+  for (let i = 0; i < layout.wires.length; i++) {
+    const w = layout.wires[i];
+    note(firstInto, w.dstId, w.dstPort, i);
+    note(firstOutOf, w.srcId, w.srcPort, i);
+    let group = bySrc.get(w.srcId);
+    if (!group) bySrc.set(w.srcId, (group = []));
+    group.push(w);
+  }
+  const portWires = new Map<PlacedComponent, { in: number[]; out: number[] }>();
+  for (const c of layout.components) {
+    portWires.set(c, {
+      in: c.inPorts.map((slot) => firstInto.get(c.id)?.get(slot.port) ?? -1),
+      out: c.outPorts.map((slot) => firstOutOf.get(c.id)?.get(slot.port) ?? -1),
+    });
+  }
+
+  const junctions: DrawIndex["junctions"] = [];
+  for (const group of bySrc.values()) {
+    if (group.length < 2) continue; // single wire can't fan out
+    junctions.push({
+      realSrcId: group[0].realSrcId,
+      cells: junctionCells(group).map((key) => {
+        const [xs, ys] = key.split(",");
+        return { x: Number(xs), y: Number(ys) };
+      }),
+    });
+  }
+  return { compById, portWires, junctions };
+}
+
 export interface RenderOptions<C extends string = ThemeColorKey> {
   /** Pixel width of one layout cell. Default 12. */
   cell?: number;
@@ -236,6 +292,13 @@ export class CircCanvas<C extends string = ThemeColorKey> {
    * that bend wires for visual separation only do so where it helps.
    */
   private wireTier = new Map<number, number>();
+  /**
+   * What a draw needs from the layout and nothing else: built on the first
+   * draw and kept, because the layout is fixed for the life of the canvas.
+   * Finding where a net branches walks every cell of every wire, and doing it
+   * on each draw cost more than drawing the circuit.
+   */
+  private drawIndex: DrawIndex | null = null;
   /**
    * Map from a component id (real or synthetic subcircuit) to the real
    * primitive that drives its outgoing wires. For real components this is
@@ -1237,9 +1300,8 @@ export class CircCanvas<C extends string = ThemeColorKey> {
       ctx.fillRect(shown.x, shown.y, shown.width, shown.height);
     }
 
-    // Index components by id once per draw.
-    const compById = new Map<number, PlacedComponent>();
-    for (const c of layout.components) compById.set(c.id, c);
+    const index = (this.drawIndex ??= buildDrawIndex(layout));
+    const { compById } = index;
 
     // Wires under components, but with leading + trailing port stubs that
     // extend INTO the source/destination boxes so the wire visually meets
@@ -1255,16 +1317,14 @@ export class CircCanvas<C extends string = ThemeColorKey> {
       // box's output tail/dot match the wires leaving it.
       const driver = this.realDriverByComp.get(comp.id) ?? comp.id;
       const outValue = this.signals.get(driver) ?? undefinedValue(comp.bitWidth);
-      const inValues = comp.inPorts.map((slot) => {
-        const wireIdx = layout.wires.findIndex((w) => w.dstId === comp.id && slot.port === w.dstPort);
-        return wireIdx >= 0 ? this.wireValue.get(wireIdx) ?? undefinedValue(1) : undefinedValue(1);
-      });
+      const ports = index.portWires.get(comp)!;
+      const inValues = ports.in.map((wireIdx) =>
+        wireIdx >= 0 ? this.wireValue.get(wireIdx) ?? undefinedValue(1) : undefinedValue(1));
       // One value per output port. A chip's ports each have their own
       // driver, which the wires leaving them carry; a port nothing reads has
       // no wire and stays unknown. Anything else has the one output.
-      const outValues = comp.outPorts.map((slot) => {
+      const outValues = ports.out.map((wireIdx) => {
         if (isPrimitive(comp.kind)) return outValue;
-        const wireIdx = layout.wires.findIndex((w) => w.srcId === comp.id && slot.port === w.srcPort);
         return wireIdx >= 0 ? this.wireValue.get(wireIdx) ?? undefinedValue(1) : undefinedValue(1);
       });
       const skinArgs = {
@@ -1282,7 +1342,7 @@ export class CircCanvas<C extends string = ThemeColorKey> {
     }
 
     // Markers on top: fan-out dots, port markers (out circle, in arrow).
-    this.drawFanOutMarkers(compById);
+    this.drawFanOutMarkers(index);
     this.drawPortMarkers(compById);
     // Bus value badges for multi-bit nets, above everything.
     this.drawBusValues();
@@ -1373,25 +1433,14 @@ export class CircCanvas<C extends string = ThemeColorKey> {
    * which marked every cell of a shared trunk — invisible while the dot was
    * the wire's own colour, a ring on every cell once a theme drew one.
    */
-  private drawFanOutMarkers(compById: Map<number, PlacedComponent>): void {
-    const { ctx, cell, layout, theme } = this;
-    // group wires by srcId
-    const bySrc = new Map<number, RoutedWire[]>();
-    for (const w of layout.wires) {
-      let arr = bySrc.get(w.srcId);
-      if (!arr) { arr = []; bySrc.set(w.srcId, arr); }
-      arr.push(w);
-    }
-    for (const [, group] of bySrc) {
-      if (group.length < 2) continue; // single wire can't fan out
+  private drawFanOutMarkers(index: DrawIndex): void {
+    const { ctx, cell, theme } = this;
+    for (const group of index.junctions) {
       // All wires in a fan-out group share a real driver, so any of them
       // works for picking the dot color.
-      const v = this.signals.get(group[0].realSrcId) ?? undefinedValue(1);
+      const v = this.signals.get(group.realSrcId) ?? undefinedValue(1);
       ctx.fillStyle = theme.colors[wireColorKey(wireStyleOf(v))] ?? "#444";
-      for (const key of junctionCells(group)) {
-        const [xs, ys] = key.split(",");
-        const cx = Number(xs);
-        const cy = Number(ys);
+      for (const { x: cx, y: cy } of group.cells) {
         if (theme.fanOutMarker) {
           // A theme that marks junctions itself gets the cell and the group's
           // value; the site draws a ring with the pane showing through.

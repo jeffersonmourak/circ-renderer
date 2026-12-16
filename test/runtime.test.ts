@@ -389,3 +389,132 @@ test("a failed runtime refuses every memory mutation and still answers reads", (
   expect(rt.readMemWord(7, 0)).toEqual({ value: 0n, defined: 0n, width: 8 });
   expect(rt.memories().map((m) => m.name)).toEqual(["code"]);
 });
+
+// ---- bulk output read -------------------------------------------------------
+//
+// `bulk_*.wasm` are the same sources as their namesakes, compiled by a
+// circ-compiler whose runtime exports `outputBuffer`/`storeOutputs`. The older
+// fixtures above have neither, so every earlier test is the fallback's proof.
+
+const perNode = (rt: CircRuntime) =>
+  new Map(rt.topology.components.map((c) => [c.id, rt.readValue(c.id)]));
+
+test("bulk snapshot: the fixture carries the bulk exports and the old one does not", async () => {
+  const bulk = await load("bulk_slice_then_concat.wasm");
+  const old = await load("slice_then_concat.wasm");
+  expect(typeof bulk.raw.outputBuffer).toBe("function");
+  expect(typeof bulk.raw.storeOutputs).toBe("function");
+  expect(old.raw.outputBuffer).toBeUndefined();
+});
+
+test("bulk snapshot: agrees with a node-by-node read after every drive", async () => {
+  const rt = await load("bulk_slice_then_concat.wasm");
+  const a = idOf(rt, "a");
+  expect(rt.snapshot()).toEqual(perNode(rt));
+  // Fully defined, partly defined, fully undefined, and back.
+  for (const [value, defined] of [[6n, 0xfn], [9n, 0xfn], [0b0101n, 0b0011n], [0n, 0n], [15n, 0xfn], [15n, 0xfn]] as const) {
+    rt.setValueAndRun(a, value, defined);
+    expect(rt.snapshot()).toEqual(perNode(rt));
+  }
+  expect(rt.snapshot().get(idOf(rt, "o"))).toEqual({ value: 15n, defined: 0xfn, width: 4 });
+});
+
+test("bulk snapshot: a node that did not change keeps its value", async () => {
+  const rt = await load("bulk_slice_then_concat.wasm");
+  const a = idOf(rt, "a");
+  const o = idOf(rt, "o");
+  rt.setValueAndRun(a, 6n, 0xfn);
+  const first = rt.snapshot();
+  const second = rt.snapshot();
+  expect(second).not.toBe(first);
+  for (const [id, value] of first) expect(second.get(id)).toBe(value);
+  rt.setValueAndRun(a, 9n, 0xfn);
+  const third = rt.snapshot();
+  expect(third.get(o)).toEqual({ value: 9n, defined: 0xfn, width: 4 });
+  // The earlier snapshot is the caller's: a later read does not rewrite it.
+  expect(first.get(o)).toEqual({ value: 6n, defined: 0xfn, width: 4 });
+});
+
+test("bulk snapshot: every read is undefined after a failed settle", async () => {
+  const rt = await load("bulk_gated_oscillator.wasm");
+  const enable = idOf(rt, "enable");
+  rt.setPinAndRun(enable, 0);
+  expect(rt.snapshot()).toEqual(perNode(rt));
+  expect(() => rt.setPinAndRun(enable, 1)).toThrow(NoSettleError);
+  const after = rt.snapshot();
+  expect(after).toEqual(perNode(rt));
+  for (const value of after.values()) expect(value.defined).toBe(0n);
+});
+
+// project-inverter_fed_module.wasm:
+//   buf.circ   input a
+//              output y(in = not(in = not(in = a).out).out)
+//   main.circ  import buf "buf.circ"
+//              input x
+//              buf b(a = not(in = x).out)
+//              output y(in = b.y)
+// So y = not x. The module's input pin `a` is driven by an inverter: a boot
+// that forces `a` low holds a value its driver never produced.
+test("the default boot drives root pins only, so a module fed by an inverter reads right", async () => {
+  const bytes = new Uint8Array(readFileSync(join(import.meta.dir, "fixtures", "project-inverter_fed_module.wasm")));
+  const rt = await CircRuntime.loadFromBytes(bytes);
+  const root = (name: string) => rt.topology.components.find((c) => c.name === name && c.origin.length === 0)!;
+  const inner = rt.topology.components.find((c) => c.name === "a" && c.origin.length > 0)!;
+  const x = root("x");
+  const y = root("y");
+
+  expect(rt.readValue(x.id)).toEqual({ value: 0n, defined: 1n, width: 1 });
+  expect(rt.readValue(y.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+  expect(rt.readValue(inner.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+
+  rt.setPinAndRun(x.id, 1);
+  expect(rt.readValue(y.id).value).toBe(0n);
+  rt.setPinAndRun(x.id, 0);
+  expect(rt.readValue(y.id).value).toBe(1n);
+});
+
+// status_inverter_fed_module.wasm is the same project, compiled by a compiler
+// whose `setPin` returns a status.
+test("setValue throws on a sub-circuit's input pin and drives nothing", async () => {
+  const { PinRefusedError, PIN_DRIVEN, PIN_NOT_AN_INPUT } = await import("../src/wasm/runtime");
+  const rt = await load("status_inverter_fed_module.wasm");
+  const root = (name: string) => rt.topology.components.find((c) => c.name === name && c.origin.length === 0)!;
+  const inner = rt.topology.components.find((c) => c.name === "a" && c.origin.length > 0)!;
+  const x = root("x");
+  const y = root("y");
+  expect(rt.readValue(y.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+
+  const refused = (id: number) => {
+    try {
+      rt.setValue(id, 0n, 1n);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+  const driven = refused(inner.id);
+  expect(driven).toBeInstanceOf(PinRefusedError);
+  expect((driven as InstanceType<typeof PinRefusedError>).code).toBe(PIN_DRIVEN);
+  expect((driven as InstanceType<typeof PinRefusedError>).componentId).toBe(inner.id);
+  expect(() => rt.setPinAndRun(inner.id, 0)).toThrow(PinRefusedError);
+
+  // Nothing moved, and the refused value is not mirrored as if it had been driven.
+  rt.run();
+  expect(rt.readValue(inner.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+  expect(rt.readValue(y.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+
+  const notAPin = refused(y.id);
+  expect(notAPin).toBeInstanceOf(PinRefusedError);
+  expect((notAPin as InstanceType<typeof PinRefusedError>).code).toBe(PIN_NOT_AN_INPUT);
+
+  // A root pin still drives, and the module's pin follows its driver.
+  rt.setPinAndRun(x.id, 1);
+  expect(rt.readValue(inner.id).value).toBe(0n);
+  expect(rt.readValue(y.id).value).toBe(0n);
+});
+
+test("an artifact from before the status accepts the drive and throws nothing", async () => {
+  const rt = await load("project-inverter_fed_module.wasm");
+  const inner = rt.topology.components.find((c) => c.name === "a" && c.origin.length > 0)!;
+  expect(() => rt.setValue(inner.id, 0n, 1n)).not.toThrow();
+});

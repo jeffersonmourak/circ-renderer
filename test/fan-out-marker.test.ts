@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CircRuntime } from "../src/wasm/runtime";
+import { ComponentKind } from "../src/wasm/topology";
 import { CircCanvas, junctionCells as junctionsOf } from "../src/render/canvas";
 import type { RoutedWire } from "../src/layout";
 import { baseTheme } from "../src/utils/theme";
@@ -136,4 +137,37 @@ test("a trunk that several wires share is not a run of junctions", () => {
   ])).toEqual(["3,3"]);
   // A single wire never branches.
   expect(junctionsOf([wire([seg(0, 0, 3, 0), seg(3, 0, 3, 3)])])).toEqual([]);
+});
+
+// The junctions are found once per canvas, not once per draw: finding them
+// walks every cell of every wire, which on a large circuit cost more than the
+// rest of the draw. What a draw marks must not depend on which draw it is.
+test("a later draw marks the same cells in the same order, with the value of the moment", async () => {
+  const rt = await fanOut();
+  const seen: FanOutMarkerContext[] = [];
+  const theme = { ...baseTheme, fanOutMarker: (c: FanOutMarkerContext) => { seen.push({ ...c }); } };
+  const canvas = new CircCanvas(rt, { interactive: false, theme: theme as never, cell: 10 });
+  const first = seen.splice(0);
+  expect(first.length).toBeGreaterThan(0);
+
+  // The order the rule gives: sources as the layout first names them, each
+  // one's cells as `junctionCells` sorts them.
+  const bySrc = new Map<number, RoutedWire[]>();
+  for (const w of canvas.getLayout().wires) {
+    if (!bySrc.has(w.srcId)) bySrc.set(w.srcId, []);
+    bySrc.get(w.srcId)!.push(w);
+  }
+  const ruled = [...bySrc.values()].filter((g) => g.length >= 2).flatMap((g) => junctionsOf(g));
+  expect(first.map((c) => `${c.x},${c.y}`)).toEqual(ruled);
+
+  canvas.redraw();
+  expect(seen.splice(0)).toEqual(first);
+
+  // Drive every input high: the cells stay, the values follow the circuit.
+  for (const c of rt.topology.components) if (c.kind === ComponentKind.InputPin) rt.setPinSignal(c.id, 1);
+  rt.run();
+  canvas.refreshState();
+  const driven = seen.splice(0);
+  expect(driven.map((c) => `${c.x},${c.y}`)).toEqual(ruled);
+  expect(driven.some((c, i) => c.signal !== first[i].signal)).toBe(true);
 });

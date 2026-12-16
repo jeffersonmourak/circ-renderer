@@ -30,6 +30,34 @@ export class NoSettleError extends Error {
   }
 }
 
+/** `setPin` status: the id is out of range or is not an input pin. */
+export const PIN_NOT_AN_INPUT = -1;
+/** `setPin` status: the pin has a driver, so it is a sub-circuit's input pin. */
+export const PIN_DRIVEN = -8;
+
+/**
+ * Thrown when the runtime refuses to drive a pin. A sub-circuit's input pin
+ * names the signal that drives it; only a root input pin is the host's to
+ * set. Nothing was driven and the circuit is unchanged.
+ *
+ * Only artifacts whose `setPin` returns a status can raise it. An older
+ * artifact returns nothing and accepts the drive.
+ */
+export class PinRefusedError extends Error {
+  constructor(
+    readonly componentId: number,
+    /** The runtime's status: `PIN_DRIVEN` or `PIN_NOT_AN_INPUT`. */
+    readonly code: number
+  ) {
+    super(
+      code === PIN_DRIVEN
+        ? `E_PINDRIVEN: component ${componentId} is a sub-circuit's input pin; its driver sets it`
+        : `E_NOTAPIN: component ${componentId} is not an input pin (status ${code})`
+    );
+    this.name = "PinRefusedError";
+  }
+}
+
 /**
  * Exports of a per-circuit `.wasm` artifact emitted by `circ-compiler`
  * (see `templates/main.zig`). The host stages the topology blob into
@@ -59,7 +87,9 @@ export interface RuntimeExports {
   init: () => void;
   run: () => void;
   /** v2: (id, value:i64, defined:i64). v1: (id, state:i32). */
-  setPin: (componentId: number, a?: number | bigint, b?: bigint) => void;
+  /** Returns a status in current artifacts (0 driven, negative refused) and
+   *  nothing in older ones. */
+  setPin: (componentId: number, a?: number | bigint, b?: bigint) => number | void;
   // v2 ABI:
   getOutputValue?: (componentId: number) => bigint;
   getOutputDefined?: (componentId: number) => bigint;
@@ -83,6 +113,14 @@ export interface RuntimeExports {
    * DOCS/wasm-api.md.
    */
   getSimulationStatus?: () => number;
+  /**
+   * Bulk output read: `outputBuffer()` returns a pointer to one
+   * `(value, defined)` pair of u64 per node, and `storeOutputs()` fills it
+   * and returns the node count. Absent on older artifacts, so `snapshot()`
+   * feature-detects and falls back to the paired getters.
+   */
+  outputBuffer?: () => number;
+  storeOutputs?: () => number;
   // Optional / future:
   reset?: () => void;
   deinit?: () => void;
@@ -128,10 +166,11 @@ export interface LoadOptions {
   /** Skip the implicit init() after instantiation. */
   noAutoInit?: boolean;
   /**
-   * After init, every input pin is driven LOW and the circuit is settled
-   * once. This boots the simulation into a defined state instead of
-   * leaving every gate at `undefined`. Set this to `true` to opt out and
-   * keep pins floating.
+   * After init, every root input pin is driven LOW and the circuit is
+   * settled once. This boots the simulation into a defined state instead of
+   * leaving every gate at `undefined`. A sub-circuit's own input pins are
+   * left to their drivers. Set this to `true` to opt out and keep pins
+   * floating.
    */
   noInitialPinDrive?: boolean;
 }
@@ -163,6 +202,11 @@ function mergeImports(
   return out;
 }
 
+/** The artifact's linear memory is little-endian; typed-array views are the
+ *  host's. They agree everywhere a browser runs, and the bulk read is skipped
+ *  where they do not. */
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 export class CircRuntime {
   private exports: RuntimeExports;
   /** Raw WASM module bytes — kept so we can re-extract the topology section. */
@@ -178,6 +222,14 @@ export class CircRuntime {
    * (defensive — the current runtime echoes driven pins back).
    */
   private localPinStates = new Map<number, BitValue>();
+  /**
+   * The bulk snapshot's state: where the artifact's output buffer is, the
+   * words last read from it, and the value built from them for each node. A
+   * node whose words did not change keeps its `BitValue`, so a snapshot of a
+   * circuit that barely moved allocates almost nothing. `null` until the
+   * first snapshot; `false` when the artifact has no bulk export.
+   */
+  private bulk: { ptr: number; last: Uint32Array; values: (BitValue | undefined)[] } | false | null = null;
 
   constructor(
     instance: WebAssembly.Instance,
@@ -255,12 +307,14 @@ export class CircRuntime {
     const topology = decodeFullTopology(new Uint8Array(fullSections[0]));
     const rt = new CircRuntime(instance, bytes, topology);
 
-    // Boot every input pin to LOW so downstream gates settle into defined
-    // 0/1 states instead of `undefined` — otherwise the user has to click
-    // every input once before the first interaction propagates.
+    // Boot every root input pin to LOW so downstream gates settle into
+    // defined 0/1 states instead of `undefined` — otherwise the user has to
+    // click every input once before the first interaction propagates. Root
+    // pins only: a sub-circuit's input pin has a driver, and forcing it low
+    // holds a value its driver never produced until that driver next changes.
     if (!opts.noAutoInit && !opts.noInitialPinDrive) {
       for (const c of topology.components) {
-        if (c.kind === ComponentKind.InputPin) rt.setPinSignal(c.id, 0);
+        if (c.kind === ComponentKind.InputPin && c.origin.length === 0) rt.setPinSignal(c.id, 0);
       }
       rt.run();
     }
@@ -284,23 +338,28 @@ export class CircRuntime {
   }
 
   /**
-   * Drive an input pin with a full width-aware value. `value`/`defined` are
-   * masked to the pin's width before crossing the boundary. Caller must
+   * Drive a root input pin with a full width-aware value. `value`/`defined`
+   * are masked to the pin's width before crossing the boundary. Caller must
    * `run()` afterwards (or use `setValueAndRun`).
+   *
+   * @throws {PinRefusedError} if the runtime refuses the pin: it has a driver
+   *   (a sub-circuit's input pin) or is not an input pin. Nothing is driven.
    */
   setValue(componentId: number, value: bigint, defined: bigint): void {
     const width = this.widthOf(componentId);
     const mask = widthMask(width);
     const v = value & mask;
     const d = defined & mask;
-    this.settling(() => {
+    const status = this.settling(() => {
       if (this.abi === "v2") {
-        this.exports.setPin(componentId, v, d);
+        return this.exports.setPin(componentId, v, d);
       } else {
         // v1 scalar ABI: collapse to a tri-state (width-1 only).
-        this.exports.setPin(componentId, signalOf({ value: v, defined: d, width }));
+        return this.exports.setPin(componentId, signalOf({ value: v, defined: d, width }));
       }
     });
+    // An artifact that predates the status returns nothing, and drove the pin.
+    if (typeof status === "number" && status < 0) throw new PinRefusedError(componentId, status);
     // Mirrored only after the boundary call returns. `setPin` settles the
     // circuit and traps when the settle budget is exhausted, so recording
     // first would leave a value the engine never accepted — and `readValue`
@@ -409,10 +468,78 @@ export class CircRuntime {
    */
   snapshot(): Map<number, BitValue> {
     const out = new Map<number, BitValue>();
+    const words = this.storeOutputs();
+    if (words === null) {
+      for (const c of this._topology.components) {
+        out.set(c.id, this.readValue(c.id));
+      }
+      return out;
+    }
+    const { last, values } = this.bulk as Exclude<typeof this.bulk, false | null>;
+    const nodes = words.length >> 2;
+    // Asked at most once: the status cannot change while this loop runs.
+    let failed: boolean | null = null;
+    let wide: BigUint64Array | null = null;
     for (const c of this._topology.components) {
-      out.set(c.id, this.readValue(c.id));
+      const id = c.id;
+      if (id < 0 || id >= nodes) {
+        out.set(id, this.readValue(id));
+        continue;
+      }
+      const w = id << 2;
+      let bv = values[id];
+      if (
+        bv === undefined ||
+        words[w] !== last[w] || words[w + 1] !== last[w + 1] ||
+        words[w + 2] !== last[w + 2] || words[w + 3] !== last[w + 3]
+      ) {
+        wide ??= new BigUint64Array(words.buffer, words.byteOffset, nodes * 2);
+        const width = this.widthOf(id);
+        const mask = widthMask(width);
+        bv = { value: wide[id << 1] & mask, defined: wide[(id << 1) + 1] & mask, width };
+        values[id] = bv;
+        last[w] = words[w]; last[w + 1] = words[w + 1];
+        last[w + 2] = words[w + 2]; last[w + 3] = words[w + 3];
+      }
+      // The same fallback `readValue` applies, for the same reason.
+      if (bv.defined === 0n && !(failed ??= this.settleFailed())) {
+        out.set(id, this.localPinStates.get(id) ?? bv);
+      } else {
+        out.set(id, bv);
+      }
     }
     return out;
+  }
+
+  /**
+   * Have the artifact write every node's output into its bulk buffer, and
+   * return a view of it as u32 words (four per node: value low, value high,
+   * defined low, defined high). `null` when the artifact has no bulk export,
+   * the call fails, or the host is big-endian; the caller then reads node by
+   * node. The view is taken after the call, since an allocation inside the
+   * artifact may have replaced `memory.buffer`.
+   */
+  private storeOutputs(): Uint32Array | null {
+    if (this.bulk === false) return null;
+    const { outputBuffer, storeOutputs, memory } = this.exports;
+    if (this.bulk === null) {
+      const ptr =
+        LITTLE_ENDIAN && typeof outputBuffer === "function" && typeof storeOutputs === "function"
+          ? outputBuffer()
+          : -1;
+      if (ptr <= 0 || ptr % 8 !== 0) {
+        this.bulk = false;
+        return null;
+      }
+      this.bulk = { ptr, last: new Uint32Array(0), values: [] };
+    }
+    const nodes = storeOutputs!();
+    if (nodes < 0) return null;
+    if (this.bulk.last.length !== nodes * 4) {
+      this.bulk.last = new Uint32Array(nodes * 4);
+      this.bulk.values = new Array(nodes);
+    }
+    return new Uint32Array(memory.buffer, this.bulk.ptr, nodes * 4);
   }
 
   /** Collapsed single-bit snapshot, for callers that only need tri-state. */
