@@ -30,6 +30,34 @@ export class NoSettleError extends Error {
   }
 }
 
+/** `setPin` status: the id is out of range or is not an input pin. */
+export const PIN_NOT_AN_INPUT = -1;
+/** `setPin` status: the pin has a driver, so it is a sub-circuit's input pin. */
+export const PIN_DRIVEN = -8;
+
+/**
+ * Thrown when the runtime refuses to drive a pin. A sub-circuit's input pin
+ * names the signal that drives it; only a root input pin is the host's to
+ * set. Nothing was driven and the circuit is unchanged.
+ *
+ * Only artifacts whose `setPin` returns a status can raise it. An older
+ * artifact returns nothing and accepts the drive.
+ */
+export class PinRefusedError extends Error {
+  constructor(
+    readonly componentId: number,
+    /** The runtime's status: `PIN_DRIVEN` or `PIN_NOT_AN_INPUT`. */
+    readonly code: number
+  ) {
+    super(
+      code === PIN_DRIVEN
+        ? `E_PINDRIVEN: component ${componentId} is a sub-circuit's input pin; its driver sets it`
+        : `E_NOTAPIN: component ${componentId} is not an input pin (status ${code})`
+    );
+    this.name = "PinRefusedError";
+  }
+}
+
 /**
  * Exports of a per-circuit `.wasm` artifact emitted by `circ-compiler`
  * (see `templates/main.zig`). The host stages the topology blob into
@@ -59,7 +87,9 @@ export interface RuntimeExports {
   init: () => void;
   run: () => void;
   /** v2: (id, value:i64, defined:i64). v1: (id, state:i32). */
-  setPin: (componentId: number, a?: number | bigint, b?: bigint) => void;
+  /** Returns a status in current artifacts (0 driven, negative refused) and
+   *  nothing in older ones. */
+  setPin: (componentId: number, a?: number | bigint, b?: bigint) => number | void;
   // v2 ABI:
   getOutputValue?: (componentId: number) => bigint;
   getOutputDefined?: (componentId: number) => bigint;
@@ -308,23 +338,28 @@ export class CircRuntime {
   }
 
   /**
-   * Drive an input pin with a full width-aware value. `value`/`defined` are
-   * masked to the pin's width before crossing the boundary. Caller must
+   * Drive a root input pin with a full width-aware value. `value`/`defined`
+   * are masked to the pin's width before crossing the boundary. Caller must
    * `run()` afterwards (or use `setValueAndRun`).
+   *
+   * @throws {PinRefusedError} if the runtime refuses the pin: it has a driver
+   *   (a sub-circuit's input pin) or is not an input pin. Nothing is driven.
    */
   setValue(componentId: number, value: bigint, defined: bigint): void {
     const width = this.widthOf(componentId);
     const mask = widthMask(width);
     const v = value & mask;
     const d = defined & mask;
-    this.settling(() => {
+    const status = this.settling(() => {
       if (this.abi === "v2") {
-        this.exports.setPin(componentId, v, d);
+        return this.exports.setPin(componentId, v, d);
       } else {
         // v1 scalar ABI: collapse to a tri-state (width-1 only).
-        this.exports.setPin(componentId, signalOf({ value: v, defined: d, width }));
+        return this.exports.setPin(componentId, signalOf({ value: v, defined: d, width }));
       }
     });
+    // An artifact that predates the status returns nothing, and drove the pin.
+    if (typeof status === "number" && status < 0) throw new PinRefusedError(componentId, status);
     // Mirrored only after the boundary call returns. `setPin` settles the
     // circuit and traps when the settle budget is exhausted, so recording
     // first would leave a value the engine never accepted — and `readValue`

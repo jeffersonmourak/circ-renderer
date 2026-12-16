@@ -210,6 +210,31 @@ Reads (`readValue`, `snapshot`, `readMemWord`) never throw. `simulationStatus()`
 reports it directly: `0` usable, `1` exhausted. Artifacts built before bounded
 settling carry no status export and report `0`.
 
+### Which pins a host may drive
+
+Only a root input pin: an `InputPin` component whose `origin` is empty. A
+sub-circuit's input pin names the signal that drives it, and the engine folds
+it into that driver, so the pin reads as its driver does and cannot be set.
+
+```ts
+import { PinRefusedError, PIN_DRIVEN } from "circ-renderer";
+
+try {
+  runtime.setValue(id, 1n, 1n);
+} catch (error) {
+  if (!(error instanceof PinRefusedError)) throw error;
+  // error.code is PIN_DRIVEN for a sub-circuit's pin, PIN_NOT_AN_INPUT for an
+  // id that is out of range or not an input pin. Nothing was driven.
+}
+```
+
+`setValue`, `setPinSignal` and their `AndRun` forms throw `PinRefusedError`
+when the runtime refuses the pin. The canvas never does this: it toggles only
+the input pins it draws, which are the root ones. The default boot drives root
+pins only, for the same reason. Artifacts built before `setPin` returned a
+status accept the drive of a sub-circuit's pin and hold a value its driver
+never produced; do not drive them either.
+
 `buildLayout` is a pure function — useful if you want to skip Canvas and render the layout to SVG, React, or anything else. It runs the same five-stage pipeline (collapse → columns → rows → place → route) that the Zig CLI's `--preview` uses, ported to TypeScript.
 
 ## Theming

@@ -472,3 +472,49 @@ test("the default boot drives root pins only, so a module fed by an inverter rea
   rt.setPinAndRun(x.id, 0);
   expect(rt.readValue(y.id).value).toBe(1n);
 });
+
+// status_inverter_fed_module.wasm is the same project, compiled by a compiler
+// whose `setPin` returns a status.
+test("setValue throws on a sub-circuit's input pin and drives nothing", async () => {
+  const { PinRefusedError, PIN_DRIVEN, PIN_NOT_AN_INPUT } = await import("../src/wasm/runtime");
+  const rt = await load("status_inverter_fed_module.wasm");
+  const root = (name: string) => rt.topology.components.find((c) => c.name === name && c.origin.length === 0)!;
+  const inner = rt.topology.components.find((c) => c.name === "a" && c.origin.length > 0)!;
+  const x = root("x");
+  const y = root("y");
+  expect(rt.readValue(y.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+
+  const refused = (id: number) => {
+    try {
+      rt.setValue(id, 0n, 1n);
+    } catch (error) {
+      return error;
+    }
+    return null;
+  };
+  const driven = refused(inner.id);
+  expect(driven).toBeInstanceOf(PinRefusedError);
+  expect((driven as InstanceType<typeof PinRefusedError>).code).toBe(PIN_DRIVEN);
+  expect((driven as InstanceType<typeof PinRefusedError>).componentId).toBe(inner.id);
+  expect(() => rt.setPinAndRun(inner.id, 0)).toThrow(PinRefusedError);
+
+  // Nothing moved, and the refused value is not mirrored as if it had been driven.
+  rt.run();
+  expect(rt.readValue(inner.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+  expect(rt.readValue(y.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+
+  const notAPin = refused(y.id);
+  expect(notAPin).toBeInstanceOf(PinRefusedError);
+  expect((notAPin as InstanceType<typeof PinRefusedError>).code).toBe(PIN_NOT_AN_INPUT);
+
+  // A root pin still drives, and the module's pin follows its driver.
+  rt.setPinAndRun(x.id, 1);
+  expect(rt.readValue(inner.id).value).toBe(0n);
+  expect(rt.readValue(y.id).value).toBe(0n);
+});
+
+test("an artifact from before the status accepts the drive and throws nothing", async () => {
+  const rt = await load("project-inverter_fed_module.wasm");
+  const inner = rt.topology.components.find((c) => c.name === "a" && c.origin.length > 0)!;
+  expect(() => rt.setValue(inner.id, 0n, 1n)).not.toThrow();
+});

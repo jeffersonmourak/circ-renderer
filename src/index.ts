@@ -11,7 +11,15 @@ import { CircRuntime, type LoadOptions } from "./wasm/runtime";
 import { CircCanvas, type RenderOptions } from "./render/canvas";
 
 export * from "./wasm/topology";
-export { CircRuntime, MEM_ABSENT, NoSettleError, NO_SETTLE_MESSAGE } from "./wasm/runtime";
+export {
+  CircRuntime,
+  MEM_ABSENT,
+  NoSettleError,
+  NO_SETTLE_MESSAGE,
+  PinRefusedError,
+  PIN_DRIVEN,
+  PIN_NOT_AN_INPUT,
+} from "./wasm/runtime";
 export type { LoadOptions, RuntimeExports, MemInfo, Memory, MemStatus } from "./wasm/runtime";
 
 export {
