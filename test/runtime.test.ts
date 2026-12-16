@@ -445,3 +445,30 @@ test("bulk snapshot: every read is undefined after a failed settle", async () =>
   expect(after).toEqual(perNode(rt));
   for (const value of after.values()) expect(value.defined).toBe(0n);
 });
+
+// project-inverter_fed_module.wasm:
+//   buf.circ   input a
+//              output y(in = not(in = not(in = a).out).out)
+//   main.circ  import buf "buf.circ"
+//              input x
+//              buf b(a = not(in = x).out)
+//              output y(in = b.y)
+// So y = not x. The module's input pin `a` is driven by an inverter: a boot
+// that forces `a` low holds a value its driver never produced.
+test("the default boot drives root pins only, so a module fed by an inverter reads right", async () => {
+  const bytes = new Uint8Array(readFileSync(join(import.meta.dir, "fixtures", "project-inverter_fed_module.wasm")));
+  const rt = await CircRuntime.loadFromBytes(bytes);
+  const root = (name: string) => rt.topology.components.find((c) => c.name === name && c.origin.length === 0)!;
+  const inner = rt.topology.components.find((c) => c.name === "a" && c.origin.length > 0)!;
+  const x = root("x");
+  const y = root("y");
+
+  expect(rt.readValue(x.id)).toEqual({ value: 0n, defined: 1n, width: 1 });
+  expect(rt.readValue(y.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+  expect(rt.readValue(inner.id)).toEqual({ value: 1n, defined: 1n, width: 1 });
+
+  rt.setPinAndRun(x.id, 1);
+  expect(rt.readValue(y.id).value).toBe(0n);
+  rt.setPinAndRun(x.id, 0);
+  expect(rt.readValue(y.id).value).toBe(1n);
+});

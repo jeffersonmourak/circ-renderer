@@ -136,10 +136,11 @@ export interface LoadOptions {
   /** Skip the implicit init() after instantiation. */
   noAutoInit?: boolean;
   /**
-   * After init, every input pin is driven LOW and the circuit is settled
-   * once. This boots the simulation into a defined state instead of
-   * leaving every gate at `undefined`. Set this to `true` to opt out and
-   * keep pins floating.
+   * After init, every root input pin is driven LOW and the circuit is
+   * settled once. This boots the simulation into a defined state instead of
+   * leaving every gate at `undefined`. A sub-circuit's own input pins are
+   * left to their drivers. Set this to `true` to opt out and keep pins
+   * floating.
    */
   noInitialPinDrive?: boolean;
 }
@@ -276,12 +277,14 @@ export class CircRuntime {
     const topology = decodeFullTopology(new Uint8Array(fullSections[0]));
     const rt = new CircRuntime(instance, bytes, topology);
 
-    // Boot every input pin to LOW so downstream gates settle into defined
-    // 0/1 states instead of `undefined` — otherwise the user has to click
-    // every input once before the first interaction propagates.
+    // Boot every root input pin to LOW so downstream gates settle into
+    // defined 0/1 states instead of `undefined` — otherwise the user has to
+    // click every input once before the first interaction propagates. Root
+    // pins only: a sub-circuit's input pin has a driver, and forcing it low
+    // holds a value its driver never produced until that driver next changes.
     if (!opts.noAutoInit && !opts.noInitialPinDrive) {
       for (const c of topology.components) {
-        if (c.kind === ComponentKind.InputPin) rt.setPinSignal(c.id, 0);
+        if (c.kind === ComponentKind.InputPin && c.origin.length === 0) rt.setPinSignal(c.id, 0);
       }
       rt.run();
     }
