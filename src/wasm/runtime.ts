@@ -83,6 +83,14 @@ export interface RuntimeExports {
    * DOCS/wasm-api.md.
    */
   getSimulationStatus?: () => number;
+  /**
+   * Bulk output read: `outputBuffer()` returns a pointer to one
+   * `(value, defined)` pair of u64 per node, and `storeOutputs()` fills it
+   * and returns the node count. Absent on older artifacts, so `snapshot()`
+   * feature-detects and falls back to the paired getters.
+   */
+  outputBuffer?: () => number;
+  storeOutputs?: () => number;
   // Optional / future:
   reset?: () => void;
   deinit?: () => void;
@@ -163,6 +171,11 @@ function mergeImports(
   return out;
 }
 
+/** The artifact's linear memory is little-endian; typed-array views are the
+ *  host's. They agree everywhere a browser runs, and the bulk read is skipped
+ *  where they do not. */
+const LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+
 export class CircRuntime {
   private exports: RuntimeExports;
   /** Raw WASM module bytes — kept so we can re-extract the topology section. */
@@ -178,6 +191,14 @@ export class CircRuntime {
    * (defensive — the current runtime echoes driven pins back).
    */
   private localPinStates = new Map<number, BitValue>();
+  /**
+   * The bulk snapshot's state: where the artifact's output buffer is, the
+   * words last read from it, and the value built from them for each node. A
+   * node whose words did not change keeps its `BitValue`, so a snapshot of a
+   * circuit that barely moved allocates almost nothing. `null` until the
+   * first snapshot; `false` when the artifact has no bulk export.
+   */
+  private bulk: { ptr: number; last: Uint32Array; values: (BitValue | undefined)[] } | false | null = null;
 
   constructor(
     instance: WebAssembly.Instance,
@@ -409,10 +430,78 @@ export class CircRuntime {
    */
   snapshot(): Map<number, BitValue> {
     const out = new Map<number, BitValue>();
+    const words = this.storeOutputs();
+    if (words === null) {
+      for (const c of this._topology.components) {
+        out.set(c.id, this.readValue(c.id));
+      }
+      return out;
+    }
+    const { last, values } = this.bulk as Exclude<typeof this.bulk, false | null>;
+    const nodes = words.length >> 2;
+    // Asked at most once: the status cannot change while this loop runs.
+    let failed: boolean | null = null;
+    let wide: BigUint64Array | null = null;
     for (const c of this._topology.components) {
-      out.set(c.id, this.readValue(c.id));
+      const id = c.id;
+      if (id < 0 || id >= nodes) {
+        out.set(id, this.readValue(id));
+        continue;
+      }
+      const w = id << 2;
+      let bv = values[id];
+      if (
+        bv === undefined ||
+        words[w] !== last[w] || words[w + 1] !== last[w + 1] ||
+        words[w + 2] !== last[w + 2] || words[w + 3] !== last[w + 3]
+      ) {
+        wide ??= new BigUint64Array(words.buffer, words.byteOffset, nodes * 2);
+        const width = this.widthOf(id);
+        const mask = widthMask(width);
+        bv = { value: wide[id << 1] & mask, defined: wide[(id << 1) + 1] & mask, width };
+        values[id] = bv;
+        last[w] = words[w]; last[w + 1] = words[w + 1];
+        last[w + 2] = words[w + 2]; last[w + 3] = words[w + 3];
+      }
+      // The same fallback `readValue` applies, for the same reason.
+      if (bv.defined === 0n && !(failed ??= this.settleFailed())) {
+        out.set(id, this.localPinStates.get(id) ?? bv);
+      } else {
+        out.set(id, bv);
+      }
     }
     return out;
+  }
+
+  /**
+   * Have the artifact write every node's output into its bulk buffer, and
+   * return a view of it as u32 words (four per node: value low, value high,
+   * defined low, defined high). `null` when the artifact has no bulk export,
+   * the call fails, or the host is big-endian; the caller then reads node by
+   * node. The view is taken after the call, since an allocation inside the
+   * artifact may have replaced `memory.buffer`.
+   */
+  private storeOutputs(): Uint32Array | null {
+    if (this.bulk === false) return null;
+    const { outputBuffer, storeOutputs, memory } = this.exports;
+    if (this.bulk === null) {
+      const ptr =
+        LITTLE_ENDIAN && typeof outputBuffer === "function" && typeof storeOutputs === "function"
+          ? outputBuffer()
+          : -1;
+      if (ptr <= 0 || ptr % 8 !== 0) {
+        this.bulk = false;
+        return null;
+      }
+      this.bulk = { ptr, last: new Uint32Array(0), values: [] };
+    }
+    const nodes = storeOutputs!();
+    if (nodes < 0) return null;
+    if (this.bulk.last.length !== nodes * 4) {
+      this.bulk.last = new Uint32Array(nodes * 4);
+      this.bulk.values = new Array(nodes);
+    }
+    return new Uint32Array(memory.buffer, this.bulk.ptr, nodes * 4);
   }
 
   /** Collapsed single-bit snapshot, for callers that only need tri-state. */
