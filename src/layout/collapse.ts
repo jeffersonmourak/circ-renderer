@@ -6,6 +6,8 @@ import {
 import {
   CHIP_PORT_BASE,
   assignChipRows,
+  assignFacedRows,
+  chipHeight,
   type InputEdge,
   type LayoutOptions,
   type OutputEdge,
@@ -19,6 +21,8 @@ const SRC_PORT_OUT = PortName.Out;
 interface GroupKey {
   alias: string;
   subcircuit: string;
+  /** The chip's source file, from the first frame seen. Not part of the key. */
+  file: number;
 }
 const groupKeyEq = (a: GroupKey, b: GroupKey) =>
   a.alias === b.alias && a.subcircuit === b.subcircuit;
@@ -97,7 +101,7 @@ export function collapse(
       if (c.kind === ComponentKind.Wire) continue;
       if (c.origin.length === 0) continue;
       const outer = c.origin[0];
-      const key = { alias: outer.alias, subcircuit: outer.subcircuit };
+      const key = { alias: outer.alias, subcircuit: outer.subcircuit, file: outer.targetFile };
       let foundIdx = -1;
       for (let i = 0; i < groupKeys.length; i++) {
         if (groupKeyEq(groupKeys[i], key)) {
@@ -144,7 +148,30 @@ export function collapse(
     list.push({ name: c.name, port, row: 0, width: c.width });
     if (list === groupOuts[g]) groupOutPins[g].push(c.id);
   }
-  for (let g = 0; g < groupKeys.length; g++) assignChipRows(groupIns[g], groupOuts[g]);
+  // A face may size the chip. Unasked, or unanswered, the rows and the size
+  // are the compiler's.
+  const groupFace: Array<{ width: number; height: number } | undefined> = groupKeys.map(() => undefined);
+  for (let g = 0; g < groupKeys.length; g++) {
+    const ins = groupIns[g];
+    const outs = groupOuts[g];
+    const asked = opts.chipFace?.({
+      subcircuit: groupKeys[g].subcircuit,
+      name: groupKeys[g].alias,
+      file: groupKeys[g].file,
+      inputs: ins.map((s) => ({ name: s.name, width: s.width ?? 1 })),
+      outputs: outs.map((s) => ({ name: s.name, width: s.width ?? 1 })),
+    });
+    if (!asked) {
+      assignChipRows(ins, outs);
+      continue;
+    }
+    const face = {
+      width: Math.max(3, Math.ceil(asked.width)),
+      height: Math.max(chipHeight(ins.length, outs.length), Math.ceil(asked.height)),
+    };
+    groupFace[g] = face;
+    assignFacedRows(ins, outs, face.height);
+  }
 
   // A chip's output pin is a tap: whatever reads the output outside the chip
   // is wired to the pin's driver inside it, not to the pin. So the port a
@@ -230,8 +257,10 @@ export function collapse(
       bitWidth: 1,
       inSlots: groupIns[i],
       outSlots: groupOuts[i],
-      portLabels: !gateShaped(groupIns[i], groupOuts[i]),
+      portLabels: groupFace[i] === undefined && !gateShaped(groupIns[i], groupOuts[i]),
+      file: key.file,
       outDrivers: groupOutPins[i].map((pin) => driverOfOutPin.get(pin) ?? -1),
+      ...(groupFace[i] ? { face: groupFace[i] } : {}),
     });
   }
 

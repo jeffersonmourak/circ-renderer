@@ -221,7 +221,7 @@ export const drawConcat: Skin<ThemeColorKey> = ({ ctx, theme, cell, component, o
   );
 };
 
-export const drawSubcircuit: Skin<ThemeColorKey> = ({ ctx, theme, cell, component }) => {
+export const drawSubcircuit: Skin<ThemeColorKey> = ({ ctx, theme, cell, component, face }) => {
   const x0 = component.x * cell;
   const y0 = component.y * cell;
   const w = component.width * cell;
@@ -241,6 +241,11 @@ export const drawSubcircuit: Skin<ThemeColorKey> = ({ ctx, theme, cell, componen
   ctx.fill();
   ctx.stroke();
 
+  // A face takes the place of the title and the port names.
+  if (face?.shown) {
+    face.draw();
+    return;
+  }
   if (!isPrimitive(component.kind) && component.kind.tag === "subcircuit") {
     const label = `${component.kind.subcircuit}:${component.name}`;
     drawLabel(ctx, theme, cell, label, x0 + w / 2, y0 + h / 2);

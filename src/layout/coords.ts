@@ -226,10 +226,12 @@ export function toPlaced(graph: VirtualGraph, layered: LayeredGraph, coords: Coo
       bitWidth: node.bitWidth,
       slice: node.slice,
       memory: node.memory,
+      ...(node.file === undefined ? {} : { file: node.file }),
       ...(node.outDrivers === undefined ? {} : { outDrivers: node.outDrivers }),
       ...(node.inSlots && node.outSlots
         ? { portWidths: { in: node.inSlots.map((s) => s.width ?? 1), out: node.outSlots.map((s) => s.width ?? 1) } }
         : {}),
+      ...(node.face ? { faced: true } : {}),
     };
   }
   return placed;

@@ -65,10 +65,40 @@ export const wireColorKey = (style: WireStyle): ThemeColorKey =>
     : style === "bus" ? "wireBus"
     : "wireUndefined";
 
+/** A box in the context's pixels. */
+export interface FaceRect { x: number; y: number; width: number; height: number }
+
+/**
+ * What a chip's skin is told about the face attached to its module.
+ *
+ * A skin that knows nothing of faces still shows them: after the skin
+ * returns, the canvas draws whichever of `draw` and `drawProblem` applies
+ * and the skin did not call. A skin that wants the face somewhere else in
+ * its box, say under a header band, calls `draw` itself with a rectangle.
+ */
+export interface FaceSlot {
+  /** The face's name, as the host attached it. */
+  name: string;
+  /** Why the face cannot bind to this module's ports, or null. A chip with
+   * a problem keeps its plain box and must say so. */
+  problem: string | null;
+  /** False when the reader turned this chip's face off, or it has a problem. */
+  shown: boolean;
+  /** Draw the face in `rect`, by default the box less its border. */
+  draw(rect?: FaceRect): void;
+  /** Mark the chip and write `problem` beneath it. */
+  drawProblem(): void;
+}
+
 export interface SkinContext<C extends string = ThemeColorKey> {
   ctx: CanvasRenderingContext2D;
   theme: CircTheme<C>;
   cell: number;
+  /** The view's zoom; `cell * scale` is a cell's size on the screen. Absent
+   * when a host calls a skin itself, which reads as 1. */
+  scale?: number;
+  /** Present on a chip whose module has a face attached. */
+  face?: FaceSlot;
   component: PlacedComponent;
   /** Collapsed tri-state per input port (declaration order). */
   inputSignals: Signal[];

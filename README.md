@@ -237,6 +237,97 @@ never produced; do not drive them either.
 
 `buildLayout` is a pure function — useful if you want to skip Canvas and render the layout to SVG, React, or anything else. It runs the same five-stage pipeline (collapse → columns → rows → place → route) that the Zig CLI's `--preview` uses, ported to TypeScript.
 
+### Chip faces
+
+A collapsed chip can draw as a display instead of a labelled box. The host
+attaches a face to a module, and every instance of that module shows it.
+
+```ts
+import { renderCircuit, sevenSegment, numberReadout, dotMatrix } from "circ-renderer";
+
+const view = await renderCircuit({
+  url: "./clock.wasm",
+  // Asked once per collapsed chip. `chip.file` is the chip's source file
+  // (the `targetFile` of its origin frame); `chip.subcircuit` is the name
+  // it was imported under.
+  faces: (chip) =>
+    chip.subcircuit === "digit" ? { face: sevenSegment }
+    : chip.subcircuit === "register" ? { face: numberReadout, ports: { value: "q" }, options: { base: "hex" } }
+    : undefined,
+});
+```
+
+Three faces are ready-made, also offered by name in `builtinFaces` and from
+`circ-renderer/faces`:
+
+| Face | Name | Ports | Options |
+|---|---|---|---|
+| `sevenSegment` | `seven-segment` | `seg[7]`, bit 0 being segment a; optional `dp` | none |
+| `numberReadout` | `number` | `value`, 1 to 64 bits | `base`: `dec` (default), `hex`, `bin` |
+| `dotMatrix` | `dot-matrix` | `px`, 1 to 64 bits, bit 0 the top-left dot, row by row | `columns`: dots in a row |
+
+A face names the ports it reads. `ports` in the attachment maps a face's
+port onto a module port of another name, input or output. A face that
+cannot bind, because a port is missing or of the wrong width, leaves the
+chip its plain box, ringed, with the reason written beneath it:
+`seven-segment: needs seg[7]`.
+
+A face sets its chip's size in cells. The chip's ports stay on its left and
+right borders, centred on its height.
+
+A double-click on a faced chip turns its face off, back to the plain box
+with its port names, and on again; `onFaceToggle(chip, shown)` tells the
+host. `view.setFaceShown(id, shown)` does the same from code, `view.faces()`
+lists every chip with a face and its state (`shown`, `hidden` or `problem`),
+and `view.rebuildLayout()` asks `faces` again after the host's answer has
+changed.
+
+Only a chip at the root of the circuit is drawn as a box, so a face on a
+module nested inside another module is not visible yet.
+
+**Writing a face.** A face is a plain object, and `draw` is a function of
+plain data and a 2D context. It reads no DOM and no page global, so the same
+face can draw on an offscreen canvas in a worker.
+
+```ts
+import type { Face } from "circ-renderer";
+
+const lamp: Face = {
+  name: "lamp",
+  ports: [{ name: "on", width: 1 }],
+  size: () => ({ width: 5, height: 5 }),   // cells
+  draw({ ctx, width, height, colors, ports }) {
+    const lit = ports.on && (ports.on.defined & ports.on.value & 1n) === 1n;
+    ctx.fillStyle = lit ? (colors.faceOn ?? "#ff4d3d") : "#333";
+    ctx.beginPath();
+    ctx.arc(width / 2, height / 2, Math.min(width, height) * 0.4, 0, Math.PI * 2);
+    ctx.fill();
+  },
+};
+```
+
+`draw` receives the context translated to the face's corner and clipped to
+its box; `width` and `height` in pixels; `cell` and `scale`, whose product is
+a cell's size on the screen, so a face can simplify when small; the theme's
+`colors`; `ports` by the face's own names, each `{ value, defined, width }`;
+`hovered`; and `options`. The ready-made faces read the colour keys
+`faceBackground`, `faceOn`, `faceUnknown` and `faceLabel`, each with its own
+fallback, and the canvas reads `faceProblem` and `faceProblemText`.
+
+Three fields are reserved and not filled yet: `duty` on a port value (the
+fraction of time each bit was high since the last frame, for a multiplexed
+display), `memory` on the frame (a screen backed by a ram), and `rows` in a
+face's size (placing its ports).
+
+A skin for `"subcircuit"` is handed the face as `face`: `{ name, problem,
+shown, draw(rect?), drawProblem() }`. A skin that ignores it still shows the
+face, because the canvas draws whichever of the two the skin did not call. A
+skin that wants the face elsewhere in its box calls `face.draw(rect)`.
+
+A host that only needs to size a chip can use the layout hook directly:
+`layoutOptions.chipFace(chip)` returns `{ width, height }` in cells, or
+`undefined` to leave the chip as the compiler's `--preview` sizes it.
+
 ## Theming
 
 A theme is a record of colors plus optional per-kind drawing functions. A skin's
@@ -412,6 +503,8 @@ type Skin = (ctx: {
   outputSignals: Signal[];         // one per component.outPorts entry
   outputValues: BitValue[];        // width-aware value per out port
   hovered: boolean;
+  scale?: number;                  // the view's zoom, when the canvas calls the skin
+  face?: FaceSlot;                 // a chip whose module has a face; see Chip faces
 }) => void;
 ```
 
