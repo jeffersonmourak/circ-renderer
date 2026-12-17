@@ -1318,14 +1318,19 @@ export class CircCanvas<C extends string = ThemeColorKey> {
       const driver = this.realDriverByComp.get(comp.id) ?? comp.id;
       const outValue = this.signals.get(driver) ?? undefinedValue(comp.bitWidth);
       const ports = index.portWires.get(comp)!;
-      const inValues = ports.in.map((wireIdx) =>
-        wireIdx >= 0 ? this.wireValue.get(wireIdx) ?? undefinedValue(1) : undefinedValue(1));
+      const inValues = ports.in.map((wireIdx, i) =>
+        wireIdx >= 0
+          ? this.wireValue.get(wireIdx) ?? undefinedValue(1)
+          : undefinedValue(comp.portWidths?.in[i] ?? 1));
       // One value per output port. A chip's ports each have their own
-      // driver, which the wires leaving them carry; a port nothing reads has
-      // no wire and stays unknown. Anything else has the one output.
-      const outValues = ports.out.map((wireIdx) => {
+      // driver inside the chip. A wire leaving the port carries its value;
+      // a port nothing reads has no wire, so its driver is read directly.
+      // Anything else has the one output.
+      const outValues = ports.out.map((wireIdx, i) => {
         if (isPrimitive(comp.kind)) return outValue;
-        return wireIdx >= 0 ? this.wireValue.get(wireIdx) ?? undefinedValue(1) : undefinedValue(1);
+        if (wireIdx >= 0) return this.wireValue.get(wireIdx) ?? undefinedValue(1);
+        const inner = comp.outDrivers?.[i] ?? -1;
+        return (inner >= 0 ? this.signals.get(inner) : undefined) ?? undefinedValue(comp.portWidths?.out[i] ?? 1);
       });
       const skinArgs = {
         ctx, theme: theme as CircTheme<string>, cell, component: comp,

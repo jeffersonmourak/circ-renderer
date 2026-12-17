@@ -131,6 +131,7 @@ export function collapse(
   // slot and two outputs never share a pin.
   const groupIns: Slot[][] = groupKeys.map(() => []);
   const groupOuts: Slot[][] = groupKeys.map(() => []);
+  const groupOutPins: number[][] = groupKeys.map(() => []);
   const portOfPin = new Map<number, number>();
   for (const c of topology.components) {
     const g = groupOfId.get(c.id);
@@ -140,7 +141,8 @@ export function collapse(
     if (list === null) continue;
     const port = chipPortByte(c.name, list.length);
     portOfPin.set(c.id, port);
-    list.push({ name: c.name, port, row: 0 });
+    list.push({ name: c.name, port, row: 0, width: c.width });
+    if (list === groupOuts[g]) groupOutPins[g].push(c.id);
   }
   for (let g = 0; g < groupKeys.length; g++) assignChipRows(groupIns[g], groupOuts[g]);
 
@@ -149,6 +151,7 @@ export function collapse(
   // wire leaves by is the output pin its source drives (the first, when one
   // signal is exported twice).
   const outPortOfDriver = new Map<number, number>();
+  const driverOfOutPin = new Map<number, number>();
   for (const conn of topology.connections) {
     if (kindOf.get(conn.toId) !== ComponentKind.OutputPin) continue;
     const port = portOfPin.get(conn.toId);
@@ -156,6 +159,7 @@ export function collapse(
     const driver = isPassthrough(conn.fromId) ? resolvedSource.get(conn.fromId) : conn.fromId;
     if (driver === undefined || groupOfId.get(driver) !== groupOfId.get(conn.toId)) continue;
     if (!outPortOfDriver.has(driver)) outPortOfDriver.set(driver, port);
+    driverOfOutPin.set(conn.toId, driver);
   }
 
   // 5. Walk connections, accumulate edges per virtual node.
@@ -227,6 +231,7 @@ export function collapse(
       inSlots: groupIns[i],
       outSlots: groupOuts[i],
       portLabels: !gateShaped(groupIns[i], groupOuts[i]),
+      outDrivers: groupOutPins[i].map((pin) => driverOfOutPin.get(pin) ?? -1),
     });
   }
 
