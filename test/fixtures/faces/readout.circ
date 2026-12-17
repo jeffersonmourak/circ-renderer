@@ -1,0 +1,2 @@
+input[8] value
+led[8] shown(in=value)

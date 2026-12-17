@@ -1,0 +1,4 @@
+input[7] seg
+input dp
+led[7] segments(in=seg)
+led point(in=dp)

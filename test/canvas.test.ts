@@ -867,3 +867,27 @@ test("a chip's skin gets one signal per output port, each from its own driver", 
   expect(last("cout_or").outputSignals).toEqual([1]);
   expect(last("cout").outputSignals).toEqual([]);
 });
+
+test("a chip's output that nothing reads still shows its value to the skin", async () => {
+  // faces.circ instantiates `gate` and reads its `q` nowhere, so no wire
+  // leaves the port. The value used to arrive as undefined.
+  const rt = await CircRuntime.loadFromBytes(new Uint8Array(readFileSync(join(FIX, "faces.wasm"))));
+  const { theme, seen } = recordingTheme();
+  const canvas = new CircCanvas(rt, { interactive: false, theme });
+  const layout = canvas.getLayout();
+  const gate = layout.components.find((c) => c.kind.tag === "subcircuit" && c.name === "g")!;
+  expect(gate.outPorts.map((p) => p.portName)).toEqual(["q"]);
+  expect(layout.wires.some((w) => w.srcId === gate.id)).toBe(false);
+  // The port's driver is the and gate inside the chip.
+  expect(gate.outDrivers).toHaveLength(1);
+  expect(rt.topology.components.find((c) => c.id === gate.outDrivers![0])!.name).toBe("both");
+  expect(gate.portWidths).toEqual({ in: [1, 1], out: [1] });
+
+  const pin = (name: string) => layout.components.find((c) => c.name === name && c.kind.tag === "primitive")!.id;
+  const q = () => seen.filter((c) => c.component.id === gate.id).pop()!.outputValues[0];
+  canvas.setInputValue(pin("a"), 1n, 1n);
+  canvas.setInputValue(pin("b"), 1n, 1n);
+  expect(q()).toEqual({ value: 1n, defined: 1n, width: 1 });
+  canvas.setInputValue(pin("b"), 0n, 1n);
+  expect(q()).toEqual({ value: 0n, defined: 1n, width: 1 });
+});

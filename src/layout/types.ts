@@ -33,6 +33,8 @@ export interface Slot {
   name: string;
   port: number;
   row: number;
+  /** A chip port's bit width (1..64). Absent on a primitive's port. */
+  width?: number;
 }
 
 /**
@@ -80,6 +82,9 @@ export interface VirtualNode {
   /** The chip draws its port names inside its box. False for a chip shaped
    * like a built-in gate (inputs among `a`, `in`, `b`; one output `out`). */
   portLabels?: boolean;
+  /** For each of a chip's outputs, the component inside it that drives the
+   * output pin, or -1 when nothing does. Parallel to `outSlots`. */
+  outDrivers?: number[];
 }
 
 export interface VirtualGraph {
@@ -136,6 +141,11 @@ export interface PlacedComponent {
   slice?: { lo: number; hi: number };
   /** Address width for `Rom`/`Ram` components. */
   memory?: { addrWidth: number };
+  /** For each of a chip's outputs, the component inside it that drives the
+   * output pin, or -1. Parallel to `outPorts`. */
+  outDrivers?: number[];
+  /** A chip's port bit widths (1..64), parallel to `inPorts` and `outPorts`. */
+  portWidths?: { in: number[]; out: number[] };
 }
 
 export interface Segment {

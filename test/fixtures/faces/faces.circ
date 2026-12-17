@@ -1,0 +1,15 @@
+// Three display modules, each a chip at the root, and a chip whose output
+// nothing reads. test/faces.test.ts attaches a face to each.
+import digit "digit.circ"
+import readout "readout.circ"
+import matrix "matrix.circ"
+import gate "gate.circ"
+input[7] seg
+input dp
+input[8] value
+input[35] px
+input a, b
+digit d(seg=seg, dp=dp)
+readout r(value=value)
+matrix m(px=px)
+gate g(a=a, b=b)
