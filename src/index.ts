@@ -41,10 +41,41 @@ export type {
   VirtualGraph,
   VirtualNode,
   NodeKind,
+  ChipRef,
+  ChipPort,
+  ChipFaceSize,
 } from "./layout";
 
+export {
+  builtinFaces,
+  sevenSegment,
+  numberReadout,
+  dotMatrix,
+  bindFace,
+  describePort,
+  formatNumber,
+  matrixShape,
+  faceColor,
+  screenCell,
+} from "./faces";
+export type {
+  Face,
+  FaceAttachment,
+  FaceBinding,
+  BoundPort,
+  FaceColors,
+  FaceContext,
+  FaceFrame,
+  FaceMemory,
+  FaceOptions,
+  FacePortSpec,
+  FacePortValue,
+  FaceSize,
+  NumberBase,
+} from "./faces";
+
 export { CircCanvas, junctionCells } from "./render/canvas";
-export type { RenderOptions, PinEditRequest, NavigationOptions } from "./render/canvas";
+export type { RenderOptions, PinEditRequest, NavigationOptions, FaceState } from "./render/canvas";
 export { DEFAULT_ZOOM, zoomAbout, fitView } from "./render/view";
 export type { View, Size } from "./render/view";
 
@@ -69,6 +100,8 @@ export {
   type ThemeColorKey,
   type Skin,
   type SkinContext,
+  type FaceSlot,
+  type FaceRect,
   type WireDrawContext,
   type BackgroundContext,
   type PortMarkerContext,

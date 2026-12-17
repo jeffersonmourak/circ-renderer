@@ -24,10 +24,11 @@ export interface Ports {
 const SINKS = new Set<ComponentKind>([ComponentKind.OutputPin, ComponentKind.Led, ComponentKind.Wire]);
 
 export function resolvePortCoords(node: VirtualNode, x: number, y: number, w: number, h: number): Ports {
-  const inPorts = inputSlots(node).map((s) => ({ portName: s.name, port: s.port, coord: { x: sat(x - 1), y: y + s.row } }));
+  const slotOf = (s: Slot, px: number): PortSlot => ({ portName: s.name, port: s.port, coord: { x: px, y: y + s.row } });
+  const inPorts = inputSlots(node).map((s) => slotOf(s, sat(x - 1)));
   let outPorts: PortSlot[];
   if (!isPrimitive(node.kind)) {
-    outPorts = (node.outSlots ?? []).map((s) => ({ portName: s.name, port: s.port, coord: { x: x + w, y: y + s.row } }));
+    outPorts = (node.outSlots ?? []).map((s) => slotOf(s, x + w));
   } else if (SINKS.has(node.kind.kind)) {
     outPorts = [];
   } else {
@@ -69,6 +70,8 @@ export function sizeOf(node: VirtualNode): PrimitiveSize {
  * clear the names that share its row.
  */
 function chipSize(sub: string, node: VirtualNode): PrimitiveSize {
+  // A face chose the box, and collapse already grew it to hold the ports.
+  if (node.face) return { width: node.face.width, height: node.face.height };
   const ins = node.inSlots ?? [];
   const outs = node.outSlots ?? [];
   const title = sub.length + node.name.length + 3; // [, :, ]

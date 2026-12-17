@@ -61,6 +61,16 @@ export function assignChipRows(ins: Slot[], outs: Slot[]): void {
   outs.forEach((s, j) => { s.row = first + 2 * j; });
 }
 
+/** A faced chip's rows: inputs and outputs each on every other row, each
+ * group centred on a box `height` rows tall. */
+export function assignFacedRows(ins: Slot[], outs: Slot[], height: number): void {
+  for (const group of [ins, outs]) {
+    if (group.length === 0) continue;
+    const first = Math.max(1, Math.floor((height - (2 * group.length - 1)) / 2));
+    group.forEach((s, i) => { s.row = first + 2 * i; });
+  }
+}
+
 export interface VirtualNode {
   id: number;
   kind: NodeKind;
@@ -80,11 +90,17 @@ export interface VirtualNode {
   inSlots?: Slot[];
   outSlots?: Slot[];
   /** The chip draws its port names inside its box. False for a chip shaped
-   * like a built-in gate (inputs among `a`, `in`, `b`; one output `out`). */
+   * like a built-in gate (inputs among `a`, `in`, `b`; one output `out`),
+   * and for a chip that shows a face. */
   portLabels?: boolean;
+  /** A chip's source file: the `targetFile` of its origin frame. */
+  file?: number;
   /** For each of a chip's outputs, the component inside it that drives the
    * output pin, or -1 when nothing does. Parallel to `outSlots`. */
   outDrivers?: number[];
+  /** The box a face asked for, already grown to hold the chip's ports.
+   * Present only on a chip whose `LayoutOptions.chipFace` answered. */
+  face?: { width: number; height: number };
 }
 
 export interface VirtualGraph {
@@ -141,11 +157,15 @@ export interface PlacedComponent {
   slice?: { lo: number; hi: number };
   /** Address width for `Rom`/`Ram` components. */
   memory?: { addrWidth: number };
+  /** A chip's source file: the `targetFile` of its origin frame. */
+  file?: number;
   /** For each of a chip's outputs, the component inside it that drives the
    * output pin, or -1. Parallel to `outPorts`. */
   outDrivers?: number[];
   /** A chip's port bit widths (1..64), parallel to `inPorts` and `outPorts`. */
   portWidths?: { in: number[]; out: number[] };
+  /** The chip was sized by a face (`LayoutOptions.chipFace`). */
+  faced?: boolean;
 }
 
 export interface Segment {
@@ -173,8 +193,47 @@ export interface LayoutGrid {
   wires: RoutedWire[];
 }
 
+/** One declared port of a chip, as `LayoutOptions.chipFace` sees it. */
+export interface ChipPort {
+  name: string;
+  /** Bit width, 1..64. */
+  width: number;
+}
+
+/** A collapsed chip, described before it has a size. */
+export interface ChipRef {
+  /** The name the chip was imported under. */
+  subcircuit: string;
+  /** The instance name. */
+  name: string;
+  /** The chip's source file: the `targetFile` of its origin frame. */
+  file: number;
+  inputs: ChipPort[];
+  outputs: ChipPort[];
+}
+
+/** The box a face asks for, in cells. */
+export interface ChipFaceSize {
+  width: number;
+  height: number;
+  /**
+   * Reserved: a row for a port, by port name, counted from the box's top
+   * edge. Not read yet; every port keeps the row the layout gives it.
+   */
+  rows?: Record<string, number>;
+}
+
 export interface LayoutOptions {
   expandMacros?: boolean;
+  /**
+   * Lets a host size a collapsed chip: called once per chip, and the chip
+   * takes the returned box, grown where needed to hold one port on every
+   * other row. Its ports are then centred on the box's height and it draws
+   * no port names. Absent, or answering `undefined`, the chip is sized from
+   * its title and ports exactly as the compiler's `--preview` sizes it,
+   * which is what the parity goldens pin.
+   */
+  chipFace?: (chip: ChipRef) => ChipFaceSize | undefined;
   /**
    * Free rows between stacked boxes. Default 1, which is what the compiler's
    * `--preview` uses and what the parity goldens are pinned at; a host whose

@@ -1,10 +1,13 @@
 import { buildLayout, type LayoutGrid, type LayoutOptions, type PlacedComponent, type RoutedWire } from "../layout";
-import { isPrimitive, type PortCoord } from "../layout/types";
+import { type ChipRef, isPrimitive, type PortCoord } from "../layout/types";
+import { bindFace, type FaceAttachment, type FaceBinding, type FacePortValue } from "../faces";
 import { type BitValue, ComponentKind, type Signal, signalOf, undefinedValue, widthMask } from "../wasm/topology";
 import type { CircRuntime } from "../wasm/runtime";
 import {
   baseTheme,
   type CircTheme,
+  type FaceRect,
+  type FaceSlot,
   type ThemeColorKey,
   wireColorKey,
   wireStyleOf,
@@ -134,6 +137,19 @@ export interface RenderOptions<C extends string = ThemeColorKey> {
   /** When true, the canvas pointer can toggle input-pin states. */
   interactive?: boolean;
   /**
+   * Chip faces. Asked once per collapsed chip at layout time; answer the
+   * face attached to the chip's module (`chip.file` is its source file), or
+   * nothing. A face that binds sizes the chip and draws in its box. One that
+   * cannot bind leaves the chip its plain box, marked with the reason.
+   * Absent, the layout is exactly the one `layoutOptions` alone gives.
+   */
+  faces?: (chip: ChipRef) => FaceAttachment | null | undefined;
+  /**
+   * A double-click turned a chip's face on or off. The canvas has already
+   * laid the circuit out again; a host that keeps the choice stores it here.
+   */
+  onFaceToggle?: (chip: FaceState, shown: boolean) => void;
+  /**
    * Called after a click toggled an input pin. Hosts that rebuild the canvas
    * (theme flips, recompiles) record pins here and replay them through
    * `setInputSignal` on the fresh instance.
@@ -238,6 +254,31 @@ function outPortOf(comp: PlacedComponent, srcPort: number): PortCoord {
   return comp.outPorts.find((p) => p.port === srcPort)?.coord ?? comp.outPort;
 }
 
+/** A chip with a face attached, as a host sees it. */
+export interface FaceState {
+  /** The chip's layout id (`getLayout()`), which changes with no relayout. */
+  id: number;
+  subcircuit: string;
+  /** The instance name. */
+  name: string;
+  file: number;
+  /** The face's name. */
+  face: string;
+  /** `shown`: the face is drawn. `hidden`: the reader turned it off.
+   * `problem`: it cannot bind, and `problem` says why. */
+  state: "shown" | "hidden" | "problem";
+  problem: string | null;
+}
+
+interface FaceRecord {
+  chip: ChipRef;
+  attachment: FaceAttachment;
+  binding: FaceBinding;
+}
+
+/** A chip is one instance of one import: the pair collapse groups by. */
+const faceKey = (subcircuit: string, name: string): string => `${subcircuit}\u0000${name}`;
+
 export class CircCanvas<C extends string = ThemeColorKey> {
   readonly canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -307,12 +348,16 @@ export class CircCanvas<C extends string = ThemeColorKey> {
    * read settled signals for synth nodes that aren't in the runtime.
    */
   private realDriverByComp = new Map<number, number>();
+  /** Every chip the host attached a face to, by `faceKey`. Rebuilt by each layout. */
+  private faceRecords = new Map<string, FaceRecord>();
+  /** Chips whose face the reader turned off, by `faceKey`. Outlives a relayout. */
+  private faceHidden = new Set<string>();
 
   constructor(
     private runtime: CircRuntime,
     private options: RenderOptions<C> = {}
   ) {
-    this.layout = buildLayout(runtime.topology, options.layoutOptions ?? {});
+    this.layout = buildLayout(runtime.topology, this.layoutOptions());
     this.canvas = document.createElement("canvas");
     const ctx = this.canvas.getContext("2d");
     if (!ctx) throw new Error("CircCanvas: 2d context unavailable");
@@ -320,12 +365,7 @@ export class CircCanvas<C extends string = ThemeColorKey> {
     this.view = this.defaultView();
     this.resize();
     this.watchParent();
-    this.computeWireTiers();
-    for (const w of this.layout.wires) {
-      if (!this.realDriverByComp.has(w.srcId)) {
-        this.realDriverByComp.set(w.srcId, w.realSrcId);
-      }
-    }
+    this.indexLayout();
     // The gestures first: on one pointer move, the gesture decides whether the
     // view is moving before the hover asks.
     if (options.navigation !== false) this.attachNavigation();
@@ -334,6 +374,108 @@ export class CircCanvas<C extends string = ThemeColorKey> {
     // fills its parent fits once the parent has been measured.
     if (options.viewport && options.viewport !== "parent") this.view = this.fitted();
     this.refreshState();
+  }
+
+  /**
+   * The layout options the canvas lays out with: the host's, and when the
+   * host supplies faces, a `chipFace` that sizes each chip whose face binds
+   * and is on. With no `faces` the host's options pass through untouched.
+   */
+  private layoutOptions(): LayoutOptions {
+    const base = this.options.layoutOptions ?? {};
+    const faces = this.options.faces;
+    this.faceRecords.clear();
+    if (!faces) return base;
+    return {
+      ...base,
+      chipFace: (chip) => {
+        const attachment = faces(chip);
+        if (!attachment) return base.chipFace?.(chip);
+        const binding = bindFace(attachment, chip);
+        const key = faceKey(chip.subcircuit, chip.name);
+        this.faceRecords.set(key, { chip, attachment, binding });
+        if (!binding.ok || this.faceHidden.has(key)) return undefined;
+        return attachment.face.size(binding.widths, attachment.options ?? {});
+      },
+    };
+  }
+
+  /** What is derived from the layout once: wire tiers and each box's driver. */
+  private indexLayout(): void {
+    this.drawIndex = null;
+    this.wireTier.clear();
+    this.computeWireTiers();
+    this.realDriverByComp.clear();
+    for (const w of this.layout.wires) {
+      if (!this.realDriverByComp.has(w.srcId)) {
+        this.realDriverByComp.set(w.srcId, w.realSrcId);
+      }
+    }
+  }
+
+  /**
+   * Lay the circuit out again and redraw: for a host whose answer to `faces`
+   * changed, and what a face toggle does. Layout ids of chips are stable
+   * across it. The view is kept; the hover is dropped, since the box under
+   * the pointer may have moved.
+   */
+  rebuildLayout(): void {
+    this.closeEditor();
+    this.layout = buildLayout(this.runtime.topology, this.layoutOptions());
+    this.indexLayout();
+    this.hoverId = null;
+    this.resize();
+    this.refreshState();
+  }
+
+  private faceRecordOf(comp: PlacedComponent): { key: string; record: FaceRecord } | null {
+    if (isPrimitive(comp.kind)) return null;
+    const key = faceKey(comp.kind.subcircuit, comp.name);
+    const record = this.faceRecords.get(key);
+    return record ? { key, record } : null;
+  }
+
+  private faceStateOf(comp: PlacedComponent): FaceState | null {
+    const found = this.faceRecordOf(comp);
+    if (!found || isPrimitive(comp.kind)) return null;
+    const { key, record } = found;
+    const problem = record.binding.ok ? null : record.binding.problem;
+    return {
+      id: comp.id,
+      subcircuit: comp.kind.subcircuit,
+      name: comp.name,
+      file: record.chip.file,
+      face: record.attachment.face.name,
+      state: problem !== null ? "problem" : this.faceHidden.has(key) ? "hidden" : "shown",
+      problem,
+    };
+  }
+
+  /** Every chip with a face attached, in layout order. */
+  faces(): FaceState[] {
+    const out: FaceState[] = [];
+    for (const comp of this.layout.components) {
+      const state = this.faceStateOf(comp);
+      if (state) out.push(state);
+    }
+    return out;
+  }
+
+  /**
+   * Turn one chip's face on or off, by layout id. Off, the chip is the plain
+   * box with its port names, at its plain size. Returns false for a
+   * component with no face, or one whose face has a problem. Fires no
+   * callback: the host called it.
+   */
+  setFaceShown(id: number, shown: boolean): boolean {
+    const comp = this.layout.components.find((c) => c.id === id);
+    const found = comp ? this.faceRecordOf(comp) : null;
+    if (!found || !found.record.binding.ok) return false;
+    if (shown === !this.faceHidden.has(found.key)) return true;
+    if (shown) this.faceHidden.delete(found.key);
+    else this.faceHidden.add(found.key);
+    this.rebuildLayout();
+    return true;
   }
 
   /**
@@ -682,6 +824,16 @@ export class CircCanvas<C extends string = ThemeColorKey> {
       this.options.onPinToggle?.(id, next);
       this.options.onPinChange?.(id, this.getInputValue(id)!);
     };
+    // A double-click on a chip turns its face off, and on again.
+    const onDoubleClick = (e: MouseEvent) => {
+      const id = this.componentAtEvent(e);
+      const comp = id === null ? undefined : this.layout.components.find((c) => c.id === id);
+      const state = comp ? this.faceStateOf(comp) : null;
+      if (!state || state.state === "problem") return;
+      const shown = state.state === "hidden";
+      if (!this.setFaceShown(state.id, shown)) return;
+      this.options.onFaceToggle?.({ ...state, state: shown ? "shown" : "hidden" }, shown);
+    };
     this.canvas.addEventListener("pointermove", onMove);
     this.canvas.addEventListener("pointerleave", onLeave);
     this.canvas.addEventListener("click", onClick);
@@ -690,6 +842,11 @@ export class CircCanvas<C extends string = ThemeColorKey> {
       () => this.canvas.removeEventListener("pointerleave", onLeave),
       () => this.canvas.removeEventListener("click", onClick),
     );
+    // Only a canvas with faces listens for it.
+    if (this.options.faces) {
+      this.canvas.addEventListener("dblclick", onDoubleClick);
+      this.listeners.push(() => this.canvas.removeEventListener("dblclick", onDoubleClick));
+    }
   }
 
   /**
@@ -1332,8 +1489,11 @@ export class CircCanvas<C extends string = ThemeColorKey> {
         const inner = comp.outDrivers?.[i] ?? -1;
         return (inner >= 0 ? this.signals.get(inner) : undefined) ?? undefinedValue(comp.portWidths?.out[i] ?? 1);
       });
+      const faceSlot = this.faceSlotOf(comp, inValues, outValues);
       const skinArgs = {
         ctx, theme: theme as CircTheme<string>, cell, component: comp,
+        scale: this.view.scale,
+        ...(faceSlot ? { face: faceSlot.slot } : {}),
         inputSignals: inValues.map(signalOf),
         outputSignal: signalOf(outValue),
         inputValues: inValues,
@@ -1344,6 +1504,9 @@ export class CircCanvas<C extends string = ThemeColorKey> {
       };
       const skin = pickSkin(theme as CircTheme<string>, skinArgs);
       skin(skinArgs);
+      // A skin that never heard of faces still shows them, and a face that
+      // cannot bind is never a silent plain box.
+      faceSlot?.finish();
     }
 
     // Markers on top: fan-out dots, port markers (out circle, in arrow).
@@ -1354,6 +1517,110 @@ export class CircCanvas<C extends string = ThemeColorKey> {
     // The highlight, above even those: one ring per marked component, drawn
     // here for every kind so no skin has to read `hovered` to be reachable.
     this.drawHighlights(compById);
+  }
+
+  /**
+   * The face slot a chip's skin is handed, and `finish`, which draws what the
+   * skin left undrawn. Null for a component with no face attached.
+   */
+  private faceSlotOf(
+    comp: PlacedComponent,
+    inValues: BitValue[],
+    outValues: BitValue[],
+  ): { slot: FaceSlot; finish: () => void } | null {
+    const found = this.faceRecordOf(comp);
+    if (!found) return null;
+    const { key, record } = found;
+    const { ctx, cell, theme } = this;
+    const { attachment, binding } = record;
+    const problem = binding.ok ? null : binding.problem;
+    const shown = binding.ok && !this.faceHidden.has(key);
+    let drawn = false;
+
+    const draw = (rect?: FaceRect) => {
+      if (!binding.ok || !shown) return;
+      drawn = true;
+      const inset = Math.max(1, cell * 0.3);
+      const box = rect ?? {
+        x: comp.x * cell + inset,
+        y: comp.y * cell + inset,
+        width: comp.width * cell - 2 * inset,
+        height: comp.height * cell - 2 * inset,
+      };
+      if (box.width <= 0 || box.height <= 0) return;
+      const ports: Record<string, FacePortValue> = {};
+      for (const p of binding.ports) {
+        const v = (p.side === "in" ? inValues : outValues)[p.index];
+        ports[p.name] = { value: v?.value ?? 0n, defined: v?.defined ?? 0n, width: p.width };
+      }
+      ctx.save();
+      ctx.translate(box.x, box.y);
+      ctx.beginPath();
+      const r = Math.min(cell * 0.2, box.width / 2, box.height / 2);
+      if (typeof ctx.roundRect === "function") ctx.roundRect(0, 0, box.width, box.height, r);
+      else ctx.rect(0, 0, box.width, box.height);
+      ctx.clip();
+      attachment.face.draw({
+        ctx,
+        width: box.width,
+        height: box.height,
+        cell,
+        scale: this.view.scale,
+        colors: theme.colors,
+        ports,
+        hovered: this.hoverId === comp.id || this.highlightId === comp.id,
+        options: attachment.options ?? {},
+      });
+      ctx.restore();
+    };
+
+    const drawProblem = () => {
+      if (problem === null) return;
+      drawn = true;
+      const danger = theme.colors["faceProblem"] ?? "#e03131";
+      const x = comp.x * cell;
+      const y = comp.y * cell;
+      const w = comp.width * cell;
+      const h = comp.height * cell;
+      ctx.save();
+      // The box, ringed in the problem colour.
+      ctx.strokeStyle = danger;
+      ctx.lineWidth = Math.max(1, cell * 0.16);
+      ctx.setLineDash([cell * 0.5, cell * 0.3]);
+      ctx.beginPath();
+      const r = Math.min(cell * 0.3, w / 2, h / 2);
+      if (typeof ctx.roundRect === "function") ctx.roundRect(x, y, w, h, r);
+      else ctx.rect(x, y, w, h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      // The reason, on a plate under the box so no wire reads through it.
+      const size = cell * 0.72;
+      ctx.font = `600 ${size}px ui-monospace, "SF Mono", Menlo, Consolas, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const measured = ctx.measureText(problem)?.width;
+      const textW = typeof measured === "number" ? measured : problem.length * size * 0.6;
+      const plateW = textW + cell * 0.8;
+      const plateH = size * 1.35;
+      const cx = x + w / 2;
+      const cy = y + h + plateH / 2 + cell * 0.12;
+      ctx.fillStyle = danger;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") ctx.roundRect(cx - plateW / 2, cy - plateH / 2, plateW, plateH, plateH / 2);
+      else ctx.rect(cx - plateW / 2, cy - plateH / 2, plateW, plateH);
+      ctx.fill();
+      ctx.fillStyle = theme.colors["faceProblemText"] ?? "#ffffff";
+      ctx.fillText(problem, cx, cy);
+      ctx.restore();
+    };
+
+    const slot: FaceSlot = { name: attachment.face.name, problem, shown, draw, drawProblem };
+    const finish = () => {
+      if (drawn) return;
+      if (problem !== null) drawProblem();
+      else if (shown) draw();
+    };
+    return { slot, finish };
   }
 
   /**
